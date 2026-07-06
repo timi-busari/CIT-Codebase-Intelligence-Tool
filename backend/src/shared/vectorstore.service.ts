@@ -179,3 +179,7 @@ export class VectorstoreService {
     }
   }
 }
+
+// secuirity note :
+// Internal Tooling
+// Move the code base to antother - more like deploying to Infrastructure 

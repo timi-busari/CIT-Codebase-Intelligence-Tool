@@ -10,10 +10,20 @@ import { api, ArchResult, ArchDocHistoryEntry } from "@/lib/api";
 export default function ArchitecturePage() {
   const { id } = useParams<{ id: string }>();
   const [state, setState] = useState<{
-    result: ArchResult | null; loading: boolean; error: string;
-    history: ArchDocHistoryEntry[]; selectedVersion: number | null;
+    result: ArchResult | null;
+    loading: boolean;
+    error: string;
+    history: ArchDocHistoryEntry[];
+    selectedVersion: number | null;
     copied: boolean;
-  }>({ result: null, loading: false, error: "", history: [], selectedVersion: null, copied: false });
+  }>({
+    result: null,
+    loading: false,
+    error: "",
+    history: [],
+    selectedVersion: null,
+    copied: false,
+  });
 
   const loadHistory = async () => {
     try {
@@ -33,8 +43,18 @@ export default function ArchitecturePage() {
           const latest = h[0];
           const v = await api.getArchDocVersion(id, latest.version);
           const parsed = parseMarkdown(v.content);
-          setState((s) => (s.result ? s : { ...s, result: { ...parsed, repoId: id }, selectedVersion: s.selectedVersion ?? latest.version }));
-        } catch { /* ignore */ }
+          setState((s) =>
+            s.result
+              ? s
+              : {
+                  ...s,
+                  result: { ...parsed, repoId: id },
+                  selectedVersion: s.selectedVersion ?? latest.version,
+                },
+          );
+        } catch {
+          /* ignore */
+        }
       }
     });
   }, [id]);
@@ -43,29 +63,41 @@ export default function ArchitecturePage() {
     setState((s) => ({ ...s, loading: true, error: "" }));
     try {
       const data = await api.generateArchDocs(id);
-      setState((s) => ({ ...s, result: data, loading: false, selectedVersion: null }));
+      setState((s) => ({
+        ...s,
+        result: data,
+        loading: false,
+        selectedVersion: null,
+      }));
       loadHistory();
     } catch (err: unknown) {
-      setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err), loading: false }));
+      // Generation may have completed on the backend even if the request timed out.
+      // Reload history to check for new versions.
+      const h = await loadHistory();
+      const msg = err instanceof Error ? err.message : String(err);
+      setState((s) => ({
+        ...s,
+        error: h.length > 0
+          ? `${msg}. The generation may still be processing — try selecting a version above or refreshing the page.`
+          : msg,
+        loading: false,
+      }));
     }
   };
 
   /** Parse stored markdown back into structured ArchResult fields */
   const parseMarkdown = (md: string): Omit<ArchResult, "repoId"> => {
-    // Extract summary (between ## Overview and next ## or end)
-    const summaryMatch = md.match(/## Overview\n([\s\S]*?)(?=\n## |$)/);
+    // Extract summary (between ## Overview and ## Architecture Diagram)
+    const summaryMatch = md.match(
+      /## Overview\n([\s\S]*?)(?=\n## Architecture Diagram)/,
+    );
     const summary = summaryMatch ? summaryMatch[1].trim() : "";
 
-    // Extract architecture diagram — handle various mermaid fence formats
-    let architectureDiagram = "";
-    const archSection = md.match(/## Architecture Diagram[\s\S]*?```(?:mermaid)?\s*\n([\s\S]*?)```/);
-    if (archSection) {
-      architectureDiagram = archSection[1].trim();
-    } else {
-      // Fallback: any mermaid block in the document
-      const anyMermaid = md.match(/```mermaid\s*\n([\s\S]*?)```/);
-      if (anyMermaid) architectureDiagram = anyMermaid[1].trim();
-    }
+    // Extract architecture diagram (flexible whitespace / line endings)
+    const archSection = md.match(
+      /## Architecture Diagram\s*\r?\n[\s\S]*?```\s*mermaid\s*\r?\n([\s\S]*?)```/,
+    );
+    const architectureDiagram = archSection ? archSection[1].trim() : "";
 
     // Extract repo name from title
     const nameMatch = md.match(/# Architecture: (.+)/);
@@ -84,7 +116,10 @@ export default function ArchitecturePage() {
         selectedVersion: version,
       }));
     } catch (err: unknown) {
-      setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
+      setState((s) => ({
+        ...s,
+        error: err instanceof Error ? err.message : String(err),
+      }));
     }
   };
 
@@ -132,7 +167,13 @@ export default function ArchitecturePage() {
       <div className="page">
         {state.history.length > 0 && (
           <section style={{ marginBottom: "1.5rem" }}>
-            <h3 style={{ fontSize: "0.95rem", fontWeight: 600, marginBottom: "0.5rem" }}>
+            <h3
+              style={{
+                fontSize: "0.95rem",
+                fontWeight: 600,
+                marginBottom: "0.5rem",
+              }}
+            >
               Version History
             </h3>
             <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>

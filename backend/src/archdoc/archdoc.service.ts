@@ -60,12 +60,20 @@ export class ArchDocService {
     }
 
     // 1. LLM summary — enterprise-grade multi-section
+    const t0 = Date.now();
     const summary = await this.generateSummary(repo.name, fileMap);
+    this.logger.log(
+      `Summary generated in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
 
     // 2. LLM architecture diagram (detailed)
+    const t1 = Date.now();
     const architectureDiagram = await this.generateArchitectureDiagram(
       repo.name,
       fileMap,
+    );
+    this.logger.log(
+      `Diagram generated in ${((Date.now() - t1) / 1000).toFixed(1)}s`,
     );
 
     // 3. Assemble Markdown
@@ -216,16 +224,13 @@ export class ArchDocService {
     const medFiles: string[] = [];
     for (const [fp, content] of fileMap) {
       const lower = fp.toLowerCase();
-      if (
-        highPatterns.some((p) => lower.includes(p)) &&
-        highFiles.length < 10
-      ) {
-        highFiles.push(`### ${fp}\n${content.slice(0, 4000)}`);
+      if (highPatterns.some((p) => lower.includes(p)) && highFiles.length < 6) {
+        highFiles.push(`### ${fp}\n${content.slice(0, 2000)}`);
       } else if (
         medPatterns.some((p) => lower.includes(p)) &&
-        medFiles.length < 18
+        medFiles.length < 10
       ) {
-        medFiles.push(`### ${fp}\n${content.slice(0, 2500)}`);
+        medFiles.push(`### ${fp}\n${content.slice(0, 1500)}`);
       }
     }
 
@@ -318,12 +323,16 @@ export class ArchDocService {
     ].join('\n');
 
     try {
+      this.logger.log(
+        `:::::::: prompt ::::::::::::\n${prompt}\n::::::::::::::::::::::::::`,
+      );
+
       const response = await this.llm.chat(
         [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: prompt },
         ],
-        { temperature: 0.1, maxTokens: 4000 },
+        { temperature: 0.1, maxTokens: 2500 },
       );
       return response.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
     } catch (err: any) {
@@ -514,9 +523,9 @@ export class ArchDocService {
       const lower = fp.toLowerCase();
       if (
         keyPatterns.some((p) => lower.includes(p)) &&
-        keySnippets.length < 20
+        keySnippets.length < 12
       ) {
-        keySnippets.push(`### ${fp}\n${content.slice(0, 1500)}`);
+        keySnippets.push(`### ${fp}\n${content.slice(0, 1000)}`);
       }
     }
 
@@ -571,7 +580,11 @@ export class ArchDocService {
       '',
       'RULES:',
       '- Each node ID must be a unique simple alphanumeric string (no special chars or spaces in IDs).',
+      '- Node IDs must be GLOBALLY unique across ALL subgraphs. If two subgraphs share a concept, prefix the ID (e.g. Auth_FlyWayConfig vs Employee_FlyWayConfig).',
+      '- A node ID must NOT be the same as any subgraph name.',
       '- Do NOT create self-referencing edges (A --> A).',
+      '- Edge labels must NOT use quotes. Write |label| not |"label"|.',
+      '- Each edge must connect exactly TWO nodes. Do NOT use comma-separated targets like A --> B, C. Instead write A --> B and A --> C on separate lines.',
       '- ONLY include components visible in the provided data. Do NOT invent.',
       '- Do NOT output any text before or after the mermaid code block.',
     ].join('\n');
@@ -582,231 +595,160 @@ export class ArchDocService {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: prompt },
         ],
-        { temperature: 0.1, maxTokens: 2500 },
+        { temperature: 0.1, maxTokens: 1500 },
       );
       const cleaned = response.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-
-      const extracted = this.extractMermaidFromResponse(cleaned);
-      if (extracted) {
-        return extracted;
-      }
-
-      this.logger.warn(
-        'Could not extract mermaid from LLM response (first 300 chars):',
-        cleaned.slice(0, 300),
+      this.logger.debug(
+        `LLM diagram response (${cleaned.length} chars): ${cleaned.slice(0, 200)}...`,
       );
-      return this.buildDeterministicArchitectureDiagram(
-        repoName,
-        fileMap,
-        deps,
-        entryPoints,
+
+      // Try fenced mermaid block first (flexible whitespace / line endings)
+      const mermaidMatch = cleaned.match(/```\s*mermaid\s*\r?\n([\s\S]*?)```/);
+      if (mermaidMatch) return this.sanitizeMermaid(mermaidMatch[1].trim());
+
+      // Fallback: extract raw graph/flowchart definition without fences
+      const rawGraph = cleaned.match(
+        /((?:graph|flowchart)\s+(?:TD|LR|TB|RL|BT)[\s\S]{20,})/,
       );
+      if (rawGraph) return this.sanitizeMermaid(rawGraph[1].trim());
+
+      this.logger.warn('Could not extract mermaid from LLM response');
+      return 'graph TD\n  A["No diagram generated"]';
     } catch (err: any) {
       this.logger.warn('LLM diagram generation failed', err?.message);
-      return this.buildDeterministicArchitectureDiagram(
-        repoName,
-        fileMap,
-        deps,
-        entryPoints,
-      );
+      return 'graph TD\n  A["Generation failed"]';
     }
   }
 
-  private extractMermaidFromResponse(response: string): string | null {
-    if (!response) return null;
+  // ── Mermaid sanitisation ─────────────────────────────────────────────────
 
-    // Handle fenced blocks with variable language labels: ```mermaid, ``` Mermaid,
-    // ```mmd, or even unlabeled fences that still contain a Mermaid graph.
-    const fenceRegex =
-      /(?:```|~~~)\s*([a-zA-Z0-9_-]*)\s*\r?\n([\s\S]*?)(?:```|~~~)/g;
-    let match: RegExpExecArray | null;
-    while ((match = fenceRegex.exec(response)) !== null) {
-      const lang = (match[1] ?? '').toLowerCase();
-      const body = match[2]?.trim() ?? '';
-      if (
-        lang.includes('mermaid') ||
-        lang === 'mmd' ||
-        this.looksLikeMermaidStart(body)
-      ) {
-        return body;
-      }
+  /** Fix common LLM mistakes that produce invalid mermaid syntax. */
+  private sanitizeMermaid(diagram: string): string {
+    let result = diagram
+      .split('\n')
+      .flatMap((line) => {
+        // Remove quotes inside edge labels: |"label"| → |label|
+        const fixed = line.replace(/\|\s*"([^"]*?)"\s*\|/g, '|$1|');
+
+        // Expand comma-separated targets into individual edges
+        const commaTarget = fixed.match(
+          /^(\s*)(\S+)\s*(-->|---|-.->|==>|<-->|--o|--x|<--\|?[^|]*\|?)\s*(\S+(?:,\s*\S+)+)\s*$/,
+        );
+        if (commaTarget) {
+          const [, indent, src, arrow, targets] = commaTarget;
+          return targets
+            .split(/,\s*/)
+            .map((t) => `${indent}${src} ${arrow} ${t}`);
+        }
+        return [fixed];
+      })
+      .join('\n');
+
+    // Deduplicate node IDs across subgraphs and resolve node/subgraph
+    // name collisions (e.g. subgraph Employee containing node Employee).
+    const subgraphNames = new Set<string>();
+    for (const m of result.matchAll(/^\s*subgraph\s+(\S+)/gm)) {
+      subgraphNames.add(m[1]);
     }
 
-    // Handle inline-style fences (sometimes models omit the first newline).
-    const inlineFence = response.match(
-      /(?:```|~~~)\s*(?:mermaid|mmd)\s*([\s\S]*?)(?:```|~~~)/i,
-    );
-    if (inlineFence?.[1] && this.looksLikeMermaidStart(inlineFence[1])) {
-      return inlineFence[1].trim();
-    }
+    result = this.deduplicateNodeIds(result, subgraphNames);
 
-    // Raw diagram with no fences.
-    const start = response.search(
-      /^\s*(graph|flowchart|sequenceDiagram|classDiagram|erDiagram|stateDiagram(?:-v2)?|journey|gantt|pie|mindmap|timeline)\b/im,
-    );
-    if (start >= 0) {
-      return response.slice(start).trim();
-    }
-
-    return null;
+    return result;
   }
 
-  private looksLikeMermaidStart(text: string): boolean {
-    return /^\s*(?:%%[^\n]*\n\s*)*(graph|flowchart|sequenceDiagram|classDiagram|erDiagram|stateDiagram(?:-v2)?|journey|gantt|pie|mindmap|timeline)\b/im.test(
-      text.trim(),
-    );
-  }
-
-  private buildDeterministicArchitectureDiagram(
-    repoName: string,
-    fileMap: Map<string, string>,
-    deps: string[],
-    entryPoints: string[],
+  /** Prefix duplicate node IDs with their subgraph name to make them unique. */
+  private deduplicateNodeIds(
+    diagram: string,
+    subgraphNames: Set<string>,
   ): string {
-    const filePaths = [...fileMap.keys()];
+    const lines = diagram.split('\n');
+    const globalIds = new Map<string, string>(); // id -> first subgraph
+    let currentSubgraph: string | null = null;
+    const renames = new Map<string, Map<string, string>>(); // subgraph -> (oldId -> newId)
 
-    const toBasename = (p: string) => p.split('/').pop() ?? p;
-    const uniqueNames = (paths: string[]) => [
-      ...new Set(paths.map((p) => toBasename(p)).filter(Boolean)),
-    ];
-    const pickByPattern = (patterns: string[], limit: number) =>
-      uniqueNames(
-        filePaths.filter((p) => {
-          const lower = p.toLowerCase();
-          return patterns.some((pat) => lower.includes(pat));
-        }),
-      ).slice(0, limit);
-
-    const entry = uniqueNames(entryPoints).slice(0, 5);
-    const api = pickByPattern(
-      ['controller', 'route', 'router', 'handler', 'resolver', 'gateway'],
-      6,
-    );
-    const services = pickByPattern(
-      ['service', 'usecase', 'manager', 'provider'],
-      8,
-    );
-    const data = pickByPattern(
-      ['repository', 'repo', 'entity', 'model', 'schema', 'dao', 'prisma'],
-      6,
-    );
-    const crossCutting = pickByPattern(
-      ['middleware', 'guard', 'interceptor', 'pipe', 'filter'],
-      5,
-    );
-
-    const depSet = new Set(deps.map((d) => d.toLowerCase()));
-    const external: string[] = [];
-    const hasDep = (...tokens: string[]) =>
-      [...depSet].some((d) => tokens.some((t) => d.includes(t)));
-
-    if (
-      hasDep(
-        'postgres',
-        'mysql',
-        'sqlite',
-        'mariadb',
-        'mongoose',
-        'mongodb',
-        'typeorm',
-        'sequelize',
-        'prisma',
-        'knex',
-        'jpa',
+    // Pass 1: find duplicates and build rename map
+    for (const line of lines) {
+      const trimmed = line.trim();
+      const sgMatch = trimmed.match(/^subgraph\s+(\S+)/);
+      if (sgMatch) {
+        currentSubgraph = sgMatch[1];
+        continue;
+      }
+      if (trimmed === 'end') {
+        currentSubgraph = null;
+        continue;
+      }
+      if (!currentSubgraph) continue;
+      if (
+        trimmed.includes('-->') ||
+        trimmed.includes('---') ||
+        trimmed.includes('==>') ||
+        trimmed.startsWith('style ') ||
+        !trimmed
       )
-    ) {
-      external.push('Primary Database');
-    }
-    if (hasDep('redis', 'memcached')) external.push('Cache');
-    if (hasDep('kafka', 'rabbit', 'bull', 'bullmq', 'amqp', 'sqs'))
-      external.push('Queue / Jobs');
-    if (hasDep('openai', 'cohere', 'anthropic', 'stripe', 'twilio', 'github'))
-      external.push('External APIs');
+        continue;
 
-    if (external.length === 0) {
-      external.push('External Services');
-    }
+      const idMatch = trimmed.match(/^(\w+)/);
+      if (!idMatch) continue;
+      const id = idMatch[1];
 
-    let seq = 1;
-    const nextId = () => `N${seq++}`;
-    const lines: string[] = ['graph TD'];
-    const repoNode = nextId();
-    lines.push(`  ${repoNode}["${repoName}"]`);
-
-    const addSubgraph = (title: string, labels: string[]) => {
-      if (labels.length === 0) return [] as string[];
-      const subId = title.replace(/[^a-zA-Z0-9]/g, '');
-      lines.push(`  subgraph ${subId}["${title}"]`);
-      const ids: string[] = [];
-      for (const label of labels) {
-        const id = nextId();
-        ids.push(id);
-        lines.push(`    ${id}["${label.replace(/"/g, "'")}"]`);
+      if (
+        subgraphNames.has(id) ||
+        (globalIds.has(id) && globalIds.get(id) !== currentSubgraph)
+      ) {
+        // Duplicate or conflicts with subgraph name - needs rename
+        const prefix = currentSubgraph.replace(/\s+/g, '');
+        const newId = `${prefix}_${id}`;
+        if (!renames.has(currentSubgraph)) {
+          renames.set(currentSubgraph, new Map());
+        }
+        renames.get(currentSubgraph)!.set(id, newId);
       }
-      lines.push('  end');
-      return ids;
-    };
-
-    const entryIds = addSubgraph('Entry Points', entry);
-    const crossIds = addSubgraph('Cross-Cutting', crossCutting);
-    const apiIds = addSubgraph('API Layer', api);
-    const serviceIds = addSubgraph('Service Layer', services);
-    const dataIds = addSubgraph('Data Layer', data);
-    const extIds = addSubgraph('External Services', external);
-
-    const firstNonEmpty = (...groups: string[][]) =>
-      groups.find((g) => g.length > 0) ?? [];
-
-    const firstFlow = firstNonEmpty(
-      entryIds,
-      apiIds,
-      serviceIds,
-      dataIds,
-      extIds,
-    );
-    if (firstFlow.length > 0) {
-      lines.push(`  ${repoNode} --> ${firstFlow[0]}`);
+      if (!globalIds.has(id)) globalIds.set(id, currentSubgraph);
     }
 
-    for (const id of entryIds) {
-      if (crossIds.length > 0) lines.push(`  ${id} --> ${crossIds[0]}`);
-      else if (apiIds.length > 0) lines.push(`  ${id} --> ${apiIds[0]}`);
-      else if (serviceIds.length > 0)
-        lines.push(`  ${id} --> ${serviceIds[0]}`);
-    }
+    if (renames.size === 0) return diagram;
 
-    for (const id of crossIds) {
-      if (apiIds.length > 0) lines.push(`  ${id} --> ${apiIds[0]}`);
-      else if (serviceIds.length > 0)
-        lines.push(`  ${id} --> ${serviceIds[0]}`);
-    }
-
-    for (let i = 0; i < apiIds.length; i++) {
-      if (serviceIds.length > 0) {
-        lines.push(
-          `  ${apiIds[i]} --> ${serviceIds[Math.min(i, serviceIds.length - 1)]}`,
-        );
+    // Pass 2: apply renames within subgraph blocks
+    const output: string[] = [];
+    currentSubgraph = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      const sgMatch = trimmed.match(/^subgraph\s+(\S+)/);
+      if (sgMatch) {
+        currentSubgraph = sgMatch[1];
+        output.push(line);
+        continue;
       }
-    }
-
-    for (let i = 0; i < serviceIds.length; i++) {
-      if (dataIds.length > 0) {
-        lines.push(
-          `  ${serviceIds[i]} --> ${dataIds[Math.min(i, dataIds.length - 1)]}`,
-        );
+      if (trimmed === 'end') {
+        currentSubgraph = null;
+        output.push(line);
+        continue;
       }
-      if (extIds.length > 0) {
-        lines.push(
-          `  ${serviceIds[i]} --> ${extIds[Math.min(i, extIds.length - 1)]}`,
-        );
+
+      let newLine = line;
+      if (currentSubgraph && renames.has(currentSubgraph)) {
+        const map = renames.get(currentSubgraph)!;
+        for (const [oldId, newId] of map) {
+          newLine = newLine.replace(new RegExp(`\\b${oldId}\\b`, 'g'), newId);
+        }
       }
+      // Also replace references in edges outside subgraphs
+      if (!currentSubgraph) {
+        // For edges, we need to apply ALL renames — but only for the
+        // second (duplicate) subgraph's IDs, not the first occurrence.
+        for (const [, map] of renames) {
+          for (const [oldId, newId] of map) {
+            // Only rename if this line references an edge endpoint that
+            // should point to the renamed node. We use word boundaries.
+            newLine = newLine.replace(new RegExp(`\\b${oldId}\\b`, 'g'), newId);
+          }
+        }
+      }
+      output.push(newLine);
     }
 
-    if (serviceIds.length === 0 && dataIds.length > 0 && extIds.length > 0) {
-      lines.push(`  ${dataIds[0]} --> ${extIds[0]}`);
-    }
-
-    return lines.join('\n');
+    return output.join('\n');
   }
 
   // ── Directory tree (compact) ──────────────────────────────────────────────
